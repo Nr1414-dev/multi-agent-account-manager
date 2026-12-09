@@ -38,6 +38,16 @@ pub const APP_TITLE: &str = "叠号";
 const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
+/// `max_relay_hops == 0` means A2A relay WITHOUT a hop limit: the chain keeps
+/// going while replies keep @-mentioning the next member. It only stops when
+/// a reply has no @-mention, carries an explicit stop/conclusion marker, or
+/// the user switches the workflow away from A2A relay.
+const UNLIMITED_RELAY_HOPS: u8 = 0;
+/// Emergency quota safeguard for unlimited relay ONLY. This is NOT a
+/// discussion limit: a normal discussion stops long before this via "no more
+/// @-mention" / stop marker / mode switch. It only caps a runaway @-mention
+/// loop so a stuck pair of agents cannot burn quota forever.
+const RELAY_QUOTA_SAFEGUARD_HOPS: u8 = 50;
 #[cfg_attr(not(desktop), allow(dead_code))]
 const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -21003,7 +21013,13 @@ impl SessionManager {
     workflow_mode: GroupWorkflowMode,
     max_relay_hops: u8,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, 3);
+    // 0 means unlimited relay (see UNLIMITED_RELAY_HOPS); any other value
+    // keeps the old 1..=3 clamp so the 1/2/3-hop buttons behave as before.
+    let clamped_hops = if max_relay_hops == UNLIMITED_RELAY_HOPS {
+      UNLIMITED_RELAY_HOPS
+    } else {
+      max_relay_hops.clamp(1, 3)
+    };
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -22850,8 +22866,10 @@ impl SessionManager {
       .rev()
       .collect::<Vec<_>>();
 
-    let is_a2a_active =
-      !is_hark && group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
+    let is_a2a_active = !is_hark
+      && group.workflow_mode == GroupWorkflowMode::A2aRelay
+      && (group.max_relay_hops == UNLIMITED_RELAY_HOPS
+        || hop_depth < group.max_relay_hops);
 
     let mut sys_sections: Vec<String> = Vec::new();
     if needs_full_sync {
@@ -22902,6 +22920,12 @@ impl SessionManager {
         user_sections.push(format!(
           "[接力标记说明]\n如需补充复核，可在回答末尾附上 @标记（可选：{other_names}）；无需接力则不要写 @。"
         ));
+      }
+      if group.max_relay_hops == UNLIMITED_RELAY_HOPS {
+        user_sections.push(
+          "[无限接力说明]\n本次接力没有跳数上限：只要你的回复末尾 @ 了下一位成员，接力就会继续。若讨论已达成一致需要结束，请在末尾写「KESIMPULAN BERSAMA」且不要写 @。"
+            .to_string(),
+        );
       }
     }
 
@@ -24454,6 +24478,30 @@ impl SessionManager {
     None
   }
 
+  /// Explicit end-of-discussion markers. A reply carrying one of these ends
+  /// an unlimited relay chain. Checked case-insensitively. A plain word like
+  /// "kesimpulan" on its own does NOT stop the chain, only the explicit
+  /// phrases below.
+  #[cfg_attr(not(desktop), allow(dead_code))]
+  fn reply_requests_relay_stop(reply_text: &str) -> bool {
+    const STOP_MARKERS: &[&str] = &[
+      "kesimpulan bersama",
+      "kesimpulan akhir",
+      "stop diskusi",
+      "berhenti diskusi",
+      "selesai diskusi",
+      "diskusi selesai",
+      "stop the discussion",
+      "end of discussion",
+      "end discussion",
+      "final conclusion",
+      "stop relay",
+      "berhenti relay",
+    ];
+    let lower = reply_text.to_lowercase();
+    STOP_MARKERS.iter().any(|m| lower.contains(m))
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn select_a2a_relay_targets(
     reply_text: &str,
@@ -24670,6 +24718,13 @@ impl SessionManager {
       return;
     }
 
+    // An explicit stop/conclusion marker ends the chain (unlimited relay).
+    // In limited (1/2/3-hop) mode the hop cap ends it anyway, so the check
+    // is harmless there too.
+    if Self::reply_requests_relay_stop(&reply_text) {
+      return;
+    }
+
     let mut active_visited = visited;
     if !active_visited.contains(&actual_key) {
       active_visited.push(actual_key.clone());
@@ -24685,8 +24740,20 @@ impl SessionManager {
       else {
         return;
       };
+      let max_hops = locked.store.group_chats[g_idx].max_relay_hops;
+      let unlimited = max_hops == UNLIMITED_RELAY_HOPS;
+      // Quota safeguard for unlimited relay ONLY: 50 hops is far beyond a
+      // normal discussion and exists just to cap a runaway @-mention loop.
+      // It is not a discussion limit.
+      let quota_guard_hit = unlimited && hop_depth >= RELAY_QUOTA_SAFEGUARD_HOPS;
+      if quota_guard_hit {
+        eprintln!(
+          "[a2a] unlimited relay quota safeguard hit at hop {hop_depth} in group {group_id} (safeguard, not a discussion limit)"
+        );
+      }
       if locked.store.group_chats[g_idx].workflow_mode != GroupWorkflowMode::A2aRelay
-        || hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 3)
+        || quota_guard_hit
+        || (!unlimited && hop_depth >= max_hops.clamp(1, 3))
       {
         return;
       }
@@ -24715,11 +24782,16 @@ impl SessionManager {
         })
         .collect();
 
+      // Unlimited relay must NOT exclude already-visited members: with two
+      // members (e.g. LOL <-> BRUTUS) the second reply would otherwise
+      // always be blocked, so a ping-pong discussion could never happen.
+      // Limited relay keeps the old visited filter.
+      let visited_for_select: &[AccountKey] = if unlimited { &[] } else { &active_visited };
       let next_targets = Self::select_a2a_relay_targets(
         &reply_text,
         &actual_key,
         &eligible_members,
-        &active_visited,
+        visited_for_select,
         2,
       );
       if next_targets.is_empty() {
@@ -25450,6 +25522,112 @@ mod tests {
     let del_snap = mgr.delete_external_agent(api_key.uuid).await.unwrap();
     assert_eq!(del_snap.external_agents.len(), 1);
     assert!(!del_snap.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
+  async fn a2a_unlimited_relay_allows_ping_pong_and_stop_markers() {
+    // Explicit stop markers end a discussion; an ordinary @-mention reply
+    // (even one containing the word "kesimpulan" on its own) does not.
+    assert!(SessionManager::reply_requests_relay_stop(
+      "Setuju. KESIMPULAN BERSAMA: pakai desain B."
+    ));
+    assert!(SessionManager::reply_requests_relay_stop(
+      "Stop diskusi, sudah cukup."
+    ));
+    assert!(SessionManager::reply_requests_relay_stop(
+      "Diskusi selesai, terima kasih semua."
+    ));
+    assert!(!SessionManager::reply_requests_relay_stop(
+      "Menurutku @LOL, kesimpulan sementara: lanjutkan ke sketsa."
+    ));
+    assert!(!SessionManager::reply_requests_relay_stop(
+      "Halo @BRUTUS, apa pendapatmu soal ini?"
+    ));
+
+    // Two-member ping-pong (LOL <-> BRUTUS): with an empty visited list the
+    // reply @-mentioning the previous speaker selects them again. With the
+    // old visited filter the same reply is blocked, which is exactly why
+    // unlimited relay passes an empty visited list.
+    let lol = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000a01".to_string(),
+    };
+    let brutus = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000a02".to_string(),
+    };
+    let members = vec![
+      (lol.clone(), "LOL".to_string()),
+      (brutus.clone(), "BRUTUS".to_string()),
+    ];
+    let back = SessionManager::select_a2a_relay_targets(
+      "@LOL bagaimana menurutmu?",
+      &brutus,
+      &members,
+      &[],
+      2,
+    );
+    assert_eq!(back, vec![lol.clone()]);
+    let blocked = SessionManager::select_a2a_relay_targets(
+      "@LOL bagaimana menurutmu?",
+      &brutus,
+      &members,
+      &[lol.clone(), brutus.clone()],
+      2,
+    );
+    assert!(blocked.is_empty());
+
+    // update_group_workflow: 0 is stored as unlimited, other values keep
+    // the old 1..=3 clamp.
+    let temp_dir = std::env::temp_dir()
+      .join(format!("maam-unlimited-relay-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    {
+      let mut locked = mgr.inner.lock().await;
+      locked.store.group_chats.push(GroupChatRecord {
+        id: "g-unlimited-1".to_string(),
+        name: "Grup Tanpa Batas".to_string(),
+        members: vec![lol.clone(), brutus.clone()],
+        created_at_ms: 1,
+        messages: vec![],
+        shared_context: String::new(),
+        shared_skills: vec![],
+        member_roles: vec![],
+        workflow_mode: GroupWorkflowMode::A2aRelay,
+        max_relay_hops: 2,
+        thread_bindings: vec![],
+      });
+    }
+    let snap = mgr
+      .update_group_workflow(
+        "g-unlimited-1".to_string(),
+        GroupWorkflowMode::A2aRelay,
+        0,
+      )
+      .await
+      .unwrap();
+    assert_eq!(snap.group_chats[0].max_relay_hops, 0);
+    let snap = mgr
+      .update_group_workflow(
+        "g-unlimited-1".to_string(),
+        GroupWorkflowMode::A2aRelay,
+        5,
+      )
+      .await
+      .unwrap();
+    assert_eq!(snap.group_chats[0].max_relay_hops, 3);
+    let snap = mgr
+      .update_group_workflow(
+        "g-unlimited-1".to_string(),
+        GroupWorkflowMode::A2aRelay,
+        2,
+      )
+      .await
+      .unwrap();
+    assert_eq!(snap.group_chats[0].max_relay_hops, 2);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }

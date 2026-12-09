@@ -8347,7 +8347,9 @@ function formatComposerHintText(
     workflowMode === "review"
       ? t(" · 评审流（初稿 → 评审 → 定稿）")
       : workflowMode === "a2a_relay"
-        ? t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
+        ? maxRelayHops === 0
+          ? t(" · A2A接力（无限跳）")
+          : t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
         : "";
   if (inline.hasMention) {
     if (inline.isAll) {
@@ -8396,7 +8398,9 @@ function formatComposerHintText(
     return t("评审流模式：按成员顺序串行执行（初稿 → 交叉评审 → 综合定稿）；按顺序点选上方成员或在正文按顺序 @ 可自定义先后顺序");
   }
   if (workflowMode === "a2a_relay") {
-    return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
+    return maxRelayHops === 0
+      ? t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（无限跳；50 跳为配额保护，非讨论上限；以 KESIMPULAN BERSAMA 或切换模式结束）")
+      : t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
   }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
 }
@@ -8886,6 +8890,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("无限跳")}</button>
                     </div>`
                   : ""
               }
@@ -8933,6 +8938,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
               <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
               <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>
+              <button class="workflow-hop-btn ${maxRelayHops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("无限跳")}</button>
             </div>
           ` : ""}
         </div>

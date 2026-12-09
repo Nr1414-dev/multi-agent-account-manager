@@ -1657,11 +1657,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("workflow_mode"))
         .and_then(|v| serde_json::from_value::<GroupWorkflowMode>(v.clone()).ok())
         .unwrap_or_default();
+      // 0 means unlimited relay and must survive a reload; other values
+      // keep the old 1..=3 clamp.
       let max_relay_hops = item_obj
         .get("maxRelayHops")
         .or_else(|| item_obj.get("max_relay_hops"))
         .and_then(|v| v.as_u64())
-        .map(|n| n.clamp(1, 3) as u8)
+        .map(|n| if n == 0 { 0u8 } else { n.clamp(1, 3) as u8 })
         .unwrap_or_else(default_relay_hops);
 
       let mut thread_bindings = Vec::new();
